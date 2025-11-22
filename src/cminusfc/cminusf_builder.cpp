@@ -1,4 +1,10 @@
 #include "cminusf_builder.hpp"
+#include "BasicBlock.hpp"
+#include "Constant.hpp"
+#include "GlobalVariable.hpp"
+#include "Type.hpp"
+#include "Value.hpp"
+#include "ast.hpp"
 
 #define CONST_FP(num) ConstantFP::get((float)num, module.get())
 #define CONST_INT(num) ConstantInt::get(num, module.get())
@@ -58,8 +64,44 @@ Value* CminusfBuilder::visit(ASTNum &node) {
 }
 
 Value* CminusfBuilder::visit(ASTVarDeclaration &node) {
-    // TODO: This function is empty now.
-    // Add some code here.
+    // 1. check llvm type of variable
+    Type *var_type;
+    if (node.type == TYPE_INT) {
+        var_type = INT32_T;
+    } else {
+        var_type = FLOAT_T;
+    }
+
+    // 2. check single var or array
+    if (node.num != nullptr) {
+        // get array size
+        int array_size = node.num->i_val;
+        // create llvm array type
+        var_type = ArrayType::get(var_type, array_size);
+    }
+
+    // 3. allocate memory according to scope
+    if (scope.in_global()) {
+        // global
+        // create a global var 0 initalizer
+        Constant *init = ConstantZero::get(var_type, module.get());
+        // create global var
+        auto *global_var = GlobalVariable::create(
+            node.id,
+            module.get(),
+            var_type,
+            false,
+            init
+        );
+        scope.push(node.id, global_var);
+        return global_var;
+    } else {
+        // local
+        // use alloca inst to alloc mem on frame of cur func
+        auto *local_var_alloc = builder->create_alloca(var_type);
+        scope.push(node.id, local_var_alloc);
+        return local_var_alloc;
+    }
     return nullptr;
 }
 
@@ -109,7 +151,7 @@ Value* CminusfBuilder::visit(ASTFunDeclaration &node) {
         scope.push(args[i]->get_name(), param_i);
     }
     node.compound_stmt->accept(*this);
-    if (builder->get_insert_block()->get_terminator() == nullptr) 
+    if (!builder->get_insert_block()->is_terminated()) 
     {
         if (context.func->get_return_type()->is_void_type())
             builder->create_void_ret();
@@ -123,13 +165,30 @@ Value* CminusfBuilder::visit(ASTFunDeclaration &node) {
 }
 
 Value* CminusfBuilder::visit(ASTParam &node) {
-    return nullptr;
+    Type *param_llvm_type;
+
+    if (node.type == TYPE_INT) {
+        if (node.isarray) {
+            param_llvm_type = INT32PTR_T;
+        } else {
+            param_llvm_type = INT32_T;
+        }
+    } else {
+        if (node.isarray) {
+            param_llvm_type = FLOATPTR_T;
+        } else {
+            param_llvm_type = FLOAT_T;
+        }
+    }
+
+    auto alloca_inst = builder->create_alloca(param_llvm_type);
+
+    return alloca_inst;
 }
 
 Value* CminusfBuilder::visit(ASTCompoundStmt &node) {
-    // TODO: This function is not complete.
-    // You may need to add some code here
-    // to deal with complex statements. 
+    // enter the scope
+    scope.enter();
     
     for (auto &decl : node.local_declarations) {
         decl->accept(*this);
@@ -137,9 +196,12 @@ Value* CminusfBuilder::visit(ASTCompoundStmt &node) {
 
     for (auto &stmt : node.statement_list) {
         stmt->accept(*this);
-        if (builder->get_insert_block()->get_terminator() == nullptr)
+        if (builder->get_insert_block()->is_terminated())
             break;
     }
+
+    scope.exit();
+
     return nullptr;
 }
 
@@ -157,6 +219,9 @@ Value* CminusfBuilder::visit(ASTSelectionStmt &node) {
     auto *contBB = BasicBlock::create(module.get(), "", context.func);
     Value *cond_val = nullptr;
     if (ret_val->get_type()->is_integer_type()) {
+        if (ret_val->get_type() == INT1_T) {
+            ret_val = builder->create_zext(ret_val, INT32_T);
+        }
         cond_val = builder->create_icmp_ne(ret_val, CONST_INT(0));
     } else {
         cond_val = builder->create_fcmp_ne(ret_val, CONST_FP(0.));
@@ -190,8 +255,71 @@ Value* CminusfBuilder::visit(ASTSelectionStmt &node) {
 }
 
 Value* CminusfBuilder::visit(ASTIterationStmt &node) {
-    // TODO: This function is empty now.
-    // Add some code here.
+    // 1. get cur func
+    Function *func = builder->get_insert_block()->get_parent();
+
+    // 2. gen unique name
+    static int while_counter = 0;
+    while_counter++;
+    std::string cond_label = "while.cond." + std::to_string(while_counter);
+    std::string body_label = "while.body." + std::to_string(while_counter);
+    std::string after_label = "while.after." + std::to_string(while_counter);
+
+    BasicBlock *CondBB = BasicBlock::create(
+        module.get(), 
+        cond_label,
+        func
+    );
+    BasicBlock *LoopBB = BasicBlock::create(
+        module.get(),
+        body_label,
+        func
+    );
+    BasicBlock *AfterBB = BasicBlock::create(
+        module.get(),
+        after_label,
+        func
+    );
+
+    // 3. jump to cond bb
+    builder->create_br(CondBB);
+
+    // 4. gen code for CondBB
+    builder->set_insert_point(CondBB);
+
+    // 4.1 cal value of cond expr
+    Value *cond_val = node.expression->accept(*this);
+
+    // 4.2 cmp 0 with cond -> bool
+    Value *is_true;
+    if (cond_val->get_type()->is_integer_type()) {
+        // int: cond != 0
+        if (cond_val->get_type()->is_int1_type()) {
+            cond_val = builder->create_zext(cond_val, INT32_T);
+        }
+        is_true = builder->create_icmp_ne(cond_val, CONST_INT(0));
+    } else {
+        // float: cond != 0.0
+        is_true = builder->create_fcmp_ne(cond_val, CONST_FP(0.0));
+    }
+
+    // 4.3 create conditional branch
+    builder->create_cond_br(is_true, LoopBB, AfterBB);
+
+    // 5. gen code for LoopBB
+    builder->set_insert_point(LoopBB);
+
+    // 5.1 exec loop stat
+    node.statement->accept(*this);
+
+    // 5.2 after exec, jump to condBB
+    if (builder->get_insert_block() && !builder->get_insert_block()->is_terminated()) {
+        builder->create_br(CondBB);
+    }
+
+    // 6. set afterBB
+    builder->set_insert_point(AfterBB);
+
     return nullptr;
 }
 
@@ -289,12 +417,15 @@ Value* CminusfBuilder::visit(ASTAssignExpression &node) {
     auto *expr_result = node.expression->accept(*this);
     context.require_lvalue = true;
     auto *var_addr = node.var->accept(*this);
-    if (var_addr->get_type()->get_pointer_element_type() !=
-        expr_result->get_type()) {
-        if (expr_result->get_type() == INT32_T) {
-            expr_result = builder->create_sitofp(expr_result, FLOAT_T);
-        } else {
+    auto var_type = var_addr->get_type()->get_pointer_element_type();
+    if (var_type != expr_result->get_type()) {
+        if (var_type == INT32_T) {
+            if (expr_result->get_type() == FLOAT_T)
             expr_result = builder->create_fptosi(expr_result, INT32_T);
+            else
+            expr_result = builder->create_zext(expr_result, INT32_T);
+        } else {
+            expr_result = builder->create_sitofp(expr_result, FLOAT_T);
         }
     }
     builder->create_store(expr_result, var_addr);
@@ -302,8 +433,84 @@ Value* CminusfBuilder::visit(ASTAssignExpression &node) {
 }
 
 Value* CminusfBuilder::visit(ASTSimpleExpression &node) {
-    // TODO: This function is empty now.
-    // Add some code here.
+    // 1. Base Case: No cmp ops
+    if (node.additive_expression_r == nullptr) {
+        return node.additive_expression_l->accept(*this);
+    }
+
+    // 2. Cmp Case: Eval both l&rhs
+    Value *lhs = node.additive_expression_l->accept(*this);
+    Value *rhs = node.additive_expression_r->accept(*this);
+
+    // Basic error check
+    if (lhs == nullptr || rhs == nullptr) {
+        // Log an error
+        return nullptr;
+    }
+
+    // 3. Align types(Type Unification)
+    Type *lhs_type = lhs->get_type();
+    Type *rhs_type = rhs->get_type();
+
+    if (lhs_type != rhs_type) {
+        if (lhs_type->is_float_type() || rhs_type->is_float_type()) {
+            if (!lhs_type->is_float_type()) {
+                lhs = builder->create_sitofp(lhs, FLOAT_T);
+            } else {
+                rhs = builder->create_sitofp(rhs, FLOAT_T);
+            }
+        } else if (lhs_type->is_int32_type() || rhs_type->is_int32_type()) {
+            if (!lhs_type->is_int32_type()) {
+                lhs = builder->create_zext(lhs, INT32_T);
+            } else {
+                rhs = builder->create_zext(rhs, INT32_T);
+            }
+        } else {
+            assert(lhs_type != rhs_type && "Incompatible types for comparison.\n");
+        }
+    } else if (lhs_type->is_int1_type() && rhs_type->is_int1_type()) {
+        lhs = builder->create_zext(lhs, INT32_T);
+        rhs = builder->create_zext(rhs, INT32_T);
+    }
+
+    // 4. Determine the type of cmp (i or f)
+    bool is_int = lhs->get_type()->is_integer_type();
+    bool is_float = lhs->get_type()->is_float_type();
+
+    // 5. Gen correct cmp inst based on op and type
+    if (is_int) {
+        switch (node.op) {
+            case OP_LT: // <
+                return builder->create_icmp_lt(lhs, rhs);
+            case OP_LE:
+                return builder->create_icmp_le(lhs, rhs);
+            case OP_GT:
+                return builder->create_icmp_gt(lhs, rhs);
+            case OP_EQ:
+                return builder->create_icmp_eq(lhs, rhs);
+            case OP_NEQ:
+                return builder->create_icmp_ne(lhs, rhs);
+            case OP_GE:
+                return builder->create_icmp_ge(lhs, rhs);
+        }
+    } else if (is_float) {
+        switch (node.op) {
+            case OP_LT: // <
+                return builder->create_fcmp_lt(lhs, rhs);
+            case OP_LE:
+                return builder->create_fcmp_le(lhs, rhs);
+            case OP_GT:
+                return builder->create_fcmp_gt(lhs, rhs);
+            case OP_EQ:
+                return builder->create_fcmp_eq(lhs, rhs);
+            case OP_NEQ:
+                return builder->create_fcmp_ne(lhs, rhs);
+            case OP_GE:
+                return builder->create_fcmp_ge(lhs, rhs);
+        }
+    }
+
+
     return nullptr;
 }
 
@@ -366,20 +573,35 @@ Value* CminusfBuilder::visit(ASTTerm &node) {
 
 Value* CminusfBuilder::visit(ASTCall &node) {
     auto *func = dynamic_cast<Function *>(scope.find(node.id));
+    assert(func && "Identifier is not a function");
+
     std::vector<Value *> args;
-    auto param_type = func->get_function_type()->param_begin();
+    auto param_type_iter = func->get_function_type()->param_begin();
+    
     for (auto &arg : node.args) {
         auto *arg_val = arg->accept(*this);
-        if (!arg_val->get_type()->is_pointer_type() &&
-            *param_type != arg_val->get_type()) {
-            if (arg_val->get_type()->is_integer_type()) {
+        if (!arg_val) return nullptr;
+
+        Type *expected_type = *param_type_iter;
+        Type *actual_type = arg_val->get_type();
+
+        if (actual_type != expected_type) {
+            if (actual_type->is_int1_type() && 
+                expected_type->is_int32_type()) {
+                // Handle i1(bool) -> i32 situation
+                arg_val = builder->create_zext(arg_val, INT32_T);
+            } else if (actual_type->is_int32_type() && 
+                expected_type->is_float_type()) {
+                // Handle i32 -> float
                 arg_val = builder->create_sitofp(arg_val, FLOAT_T);
-            } else {
+            } else if (actual_type->is_float_type() &&
+                expected_type->is_int32_type()) {
                 arg_val = builder->create_fptosi(arg_val, INT32_T);
             }
         }
+
         args.push_back(arg_val);
-        param_type++;
+        param_type_iter++;
     }
 
     return builder->create_call(static_cast<Function *>(func), args);

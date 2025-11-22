@@ -2,6 +2,8 @@
 #include "Instruction.hpp"
 #include "logging.hpp"
 #include <memory>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 
@@ -39,41 +41,107 @@ bool DeadCode::clear_basic_blocks(Function *func) {
 }
 
 void DeadCode::mark(Function *func) {
-    // TODO
-    
+    std::vector<Instruction *> worklist;
+
+    for (auto &bb : func->get_basic_blocks()) {
+        for (auto &ins : bb.get_instructions()) {
+            if (is_critical(&ins)) {
+                worklist.push_back(&ins);
+            }
+        }
+    }
+
+    while (!worklist.empty()) {
+        auto ins = worklist.back();
+        worklist.pop_back();
+
+        if (marked[ins]) {
+            continue;
+        }
+
+        marked[ins] = true;
+
+        for (auto op : ins->get_operands()) {
+            if (auto op_ins = dynamic_cast<Instruction *>(op)) {
+                if (!marked[op_ins]) {
+                    worklist.push_back(op_ins);
+                }
+            }
+        }
+
+    }
 }
 
 void DeadCode::mark(Instruction *ins) {
-    // TODO
+    if (marked[ins]) return;
+    marked[ins] = true;
+    for (auto op : ins->get_operands()) {
+        if (auto op_ins = dynamic_cast<Instruction *>(op)) {
+            mark(op_ins);
+        }
+    }
 }
 
 bool DeadCode::sweep(Function *func) {
-    // TODO: 删除无用指令
-    // 提示：
-    // 1. 遍历函数的基本块，删除所有标记为true的指令
-    // 2. 删除指令后，可能会导致其他指令的操作数变为无用，因此需要再次遍历函数的基本块
-    // 3. 如果删除了指令，返回true，否则返回false
-    // 4. 注意：删除指令时，需要先删除操作数的引用，然后再删除指令本身
-    // 5. 删除指令时，需要注意指令的顺序，不能删除正在遍历的指令
-    std::unordered_set<Instruction *> wait_del{};
+    std::vector<Instruction *> wait_del{};
 
     // 1. 收集所有未被标记的指令
- 
+    for (auto &bb : func->get_basic_blocks()) {
+        for (auto &ins : bb.get_instructions()) {
+            // 确保我们获取的是 Instruction 指针
+            Instruction *ins_ptr = &ins;
+            // 如果指令没有被标记，且不是关键指令，则加入删除列表
+            if (!marked[ins_ptr] && !is_critical(ins_ptr)) {
+                wait_del.push_back(ins_ptr);
+            }
+        }
+    }
 
-    // 2. 执行删除
-  
+    // 2. 执行删除（从后往前删除，避免迭代器失效）
+    for (auto it = wait_del.rbegin(); it != wait_del.rend(); ++it) {
+        auto ins = *it;
+        
+        // 从操作数的使用列表中移除当前指令，需要传入参数索引
+        for (int i = 0; i < ins->get_num_operand(); i++) {
+            auto op = ins->get_operand(i);
+            op->remove_use(ins, i);  // 传入参数索引 i
+        }
+        
+        // 从基本块中删除指令
+        ins->get_parent()->remove_instr(ins);
+        ins_count++;
+    }
+
+    // 清空标记，为下一轮准备
+    marked.clear();
     
-    return not wait_del.empty(); // changed
+    return !wait_del.empty(); // changed
 }
 
 bool DeadCode::is_critical(Instruction *ins) {
-    // TODO: 判断指令是否是无用指令
-    // 提示：
-    // 1. 如果是函数调用，且函数是纯函数，则无用
-    // 2. 如果是无用的分支指令，则无用
-    // 3. 如果是无用的返回指令，则无用
-    // 4. 如果是无用的存储指令，则无用
+    auto opcode = ins->get_instr_type();
     
+    if (ins->isTerminator()) {
+        return true;
+    }
+    
+    if (opcode == Instruction::OpID::store) {
+        return true;
+    }
+    
+    if (opcode == Instruction::OpID::ret) {
+        return true;
+    }
+    
+    if (opcode == Instruction::OpID::call) {
+        return true;
+    }
+    
+    if (opcode == Instruction::OpID::phi) {
+        return true;
+    }
+
+    return false;
 }
 
 void DeadCode::sweep_globally() {
